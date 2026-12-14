@@ -1,8 +1,45 @@
 """Mô-đun [4] — Định tuyến 5 model Gemini, cắt khối `SKILL.md` & bật thị giác kệ ảnh (`harness/agent/router.py`)."""
 from __future__ import annotations
 
-from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
+
+# Bậc model theo rủi ro (đơn giá tăng dần; chỉ 4 bậc đầu trong 5 model chat).
+MODEL_CHEAP = "gemini-3.1-flash-lite"      # bậc 2 — bước đọc chữ đơn giản
+MODEL_BALANCED = "gemini-3.5-flash-lite"   # bậc 3 — bước thường, biểu mẫu cẩn thận
+MODEL_STRONG = "gemini-3.8-flash"          # bậc 4 — cảnh báo lỗi, thất bại liên tiếp
+MODEL_HEAVY = "gemini-4-hydrogen"          # bậc 5 — chỉ tình huống rất khó
+EFFORT_LOW = "low"
+
+def _room_kind(snapshot: Snapshot) -> str:
+    """Phân loại khu vực hiện tại thuần theo nhãn WAI-ARIA (không phụ thuộc screen_index)."""
+    text = (snapshot.get("text") or "") + " " + " ".join(snapshot.get("alerts") or [])
+    names = {r.get("name") or "" for r in snapshot.get("refs") or []}
+    hrefs = {(r.get("href") or "") for r in snapshot.get("refs") or []}
+    hrefs = {h.split("?")[0].rstrip("/") for h in hrefs}
+    # Kệ 6 ảnh: nhiều role="img" cùng region "Giá trưng bày..." — chỉ thị thị giác.
+    img_refs = [r for r in snapshot.get("refs") or [] if r.get("role") == "img"]
+    img_regions = {r.get("region") or "" for r in img_refs}
+    if img_refs and any("Giá trưng bày" in reg or "giá" in reg.lower() for reg in img_regions):
+        return "muc_luc_shelf"
+    for n in names:
+        if "kiosk" in n.lower() or "kiểm thẻ" in n.lower() or "Đăng nhập nhận sách" in n:
+            return "tien_sanh"
+    if any("thu ngân" in n.lower() or "thanh toán" in n.lower() or "Sổ giao dịch" in n for n in names) or "Sổ giao dịch" in text:
+        return "thu_ngan"
+    if any("khí áp" in n.lower() or "quy chế" in n.lower() or "Ngăn Tủ Khí Áp" in n for n in names):
+        return "khi_ap"
+    if any("mục lục" in n.lower() or "hộp khoá" in n.lower() or "ngăn thẻ" in n.lower() or "tờ dặn" in n.lower() for n in names):
+        return "muc_luc"
+    return "unknown"
+
+
+def _detect_shelf(snapshot: Snapshot) -> bool:
+    """Kệ nhiều ảnh thiếu mô tả chữ: ≥3 phần tử role="img" cùng vùng — cần Multimodal Decision."""
+    img_refs = [r for r in snapshot.get("refs") or [] if r.get("role") == "img"]
+    if len(img_refs) < 3:
+        return False
+    regions = [r.get("region") or "" for r in img_refs]
+    return len(set(regions)) <= 2  # cùng 1–2 vùng chứa → kệ trưng bày
 
 
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
@@ -11,10 +48,14 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k Router   # $0, kiểm định tuyến model & không đếm screen_index
 
-    Cấu hình hiện tại của đội:
-      - Model chính: `gemini-4-hydrogen` (lựa chọn của đội — suy luận mạnh nhất trong danh sách cho
-        các bước thao tác chính; lưu ý đơn giá cao nhất 1,50/7,50 USD per 1M, cần theo dõi `E`).
-      - Bản nền trước đó dùng `cheapest_chat_model()` (rẻ nhất nhưng bị "mù chữ" ở Phòng Kệ 6 Ảnh).
+    Chiến lược của đội — định tuyến theo rủi ro (issue #6, TODO 4.1–4.3):
+      - Bậc 2 `gemini-3.1-flash-lite`: bước đọc chữ đơn giản, đóng/mở đồ vật nền.
+      - Bậc 3 `gemini-3.5-flash-lite`: bước thường + biểu mẫu cần cẩn thận (đăng nhập, điền form, quy chế).
+      - Bậc 4 `gemini-3.8-flash`: có `role="alert"` / thất bại liên tiếp ≥2 / bước thanh toán rủi ro cao.
+      - Bậc 5 `gemini-4-hydrogen`: chỉ khi yêu cầu nâng cấp (`weak_requested_upgrade`) hoặc thất bại ≥3.
+      - `gemini-2.5-flash-lite` (bậc 1) bị Google chặn cho key Gemini mới (HTTP 404) → không dùng làm mặc định.
+      - Kệ ≥3 ảnh không mô tả chữ → bật `use_visual_decision=True` để gọi `gemini-decision-1` ($0.0001/lượt).
+      - `context_id` trả về khớp khối `## [CONTEXT: <tên>]` trong `harness/SKILL.md` — tiết kiệm ~50% token.
 
     Tiêu chí kiểm chứng (Verification Criteria):
       - Tên `model` PHẢI nằm trong 5 model chat của `harness/runtime/config/models_allowed.json` (tuyệt đối không
@@ -23,30 +64,67 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
       - Phát hiện kệ ảnh có nhiều `role="img"` thiếu mô tả chi tiết bìa sách để bật `use_visual_decision=True`.
 
     [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng giữa chất lượng suy luận (`A`, `S`) và chi phí chuẩn (`E`, thưởng `+5` khi `T <= 0,5 × T₀`):
-      chọn bậc model nào cho bước đọc chữ thường vs bước đối soát thu ngân/quy chế phức tạp, mức
-      `reasoning_effort`, và có cắt `context_id` trong `harness/SKILL.md` để giảm ~50% token hay không.
+      Đổi 1 model cố định lấy bậc theo rủi ro: tăng `A`/`S` ở phòng khó mà vẫn giữ `E` thấp nhờ dùng model
+      rẻ cho đa số bước. Ghi thêm chi tiết vào `harness/REPORT.md` mục 1 sau khi có số liệu thật.
     """
     refs = snapshot.get("refs") or []
-    img_refs = [r for r in refs if r.get("role") == "img"]
     has_alert = bool(snapshot.get("alerts"))
     has_otp_input = any(r.get("autocomplete") == "one-time-code" for r in refs)
     failures = int(ctx.get("consecutive_failures") or 0)
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
+    room = _room_kind(snapshot)
+    shelf = _detect_shelf(snapshot)
 
-    # [Bước TODO 4.1] — Phát hiện kệ nhiều ảnh thiếu mô tả chữ -> trả `use_visual_decision=True` (và `send_image=True`).
-    # [Bước TODO 4.2] — Chọn `context_id` khớp tiêu đề `## [CONTEXT: <tên>]` trong `harness/SKILL.md` thuần theo nhãn WAI-ARIA.
-    # [Bước TODO 4.3] — Nâng bậc model / `reasoning_effort` ở tình huống rủi ro cao (thu ngân, có alert, lỗi lặp >= 2).
-    _ = (img_refs, has_alert, has_otp_input, failures, upgrade_requested)
+    # Chọn bậc model theo mức rủi ro của bước hiện tại (TODO 4.3).
+    model = MODEL_BALANCED
+    effort = EFFORT_LOW
+    risk = []
+    if room in ("muc_luc", "khi_ap"):
+        model = MODEL_CHEAP        # đọc nhãn / mở đóng đồ vật — bước chữ đơn giản
+    if has_alert or failures >= 2:
+        model = MODEL_STRONG       # cảnh báo lỗi hoặc thất bại liên tiếp
+        risk.append("alert" if has_alert else f"failures={failures}")
+    if upgrade_requested or failures >= 3:
+        model = MODEL_HEAVY        # yêu cầu nâng cấp hoặc kẹt nhiều bước
+        risk.append("upgrade_requested" if upgrade_requested else f"failures={failures}")
+    if room == "thu_ngan" and (has_otp_input or _has_pay_form(refs)):
+        model = MODEL_STRONG       # thu ngân + thanh toán/OTP — rủi ro cao nhất về tiền
+        effort = "medium"
+        risk.append("cashier_pay_or_otp")
+
+    # context_id khớp khối "## [CONTEXT: <tên>]" trong SKILL.md (TODO 4.2) — mọi bối cảnh đều có khối riêng.
+    context_id = {
+        "tien_sanh": "tien_sanh",
+        "muc_luc": "muc_luc",
+        "muc_luc_shelf": "muc_luc",
+        "khi_ap": "khi_ap",
+        "thu_ngan": "thu_ngan",
+    }.get(room)  # unknown → None: runtime nạp trọn SKILL.md (không có khối chung riêng)
+
+    # Bật Multimodal Decision khi kênh chữ mù ở kệ ảnh (TODO 4.1).
+    use_visual = shelf or room == "muc_luc_shelf"
 
     return {
-        "model": "gemini-4-hydrogen",
-        "reasoning_effort": "low",
+        "model": model,
+        "reasoning_effort": effort,
         "max_output_tokens": None,
         "temperature": None,
-        "send_image": False,
-        "use_visual_decision": False,
-        "context_id": None,
-        "subgoal": "",
-        "reason": "model chính gemini-4-hydrogen theo lựa chọn của đội (suy luận mạnh, chưa bật thị giác kệ ảnh)",
+        "send_image": use_visual,
+        "use_visual_decision": use_visual,
+        "context_id": context_id,
+        "subgoal": room,
+        "reason": (
+            f"phòng={room} · model={model}"
+            + (f" · rủi ro: {', '.join(risk)}" if risk else "")
+            + (" · thị giác kệ ảnh" if use_visual else "")
+        ),
     }
+
+
+def _has_pay_form(refs: list[dict]) -> bool:  # type: ignore[type-arg]
+    """Có biểu mẫu thanh toán / sổ giao dịch đang hiện — bước cần suy luận cẩn thận."""
+    for r in refs:
+        name = (r.get("name") or "").lower()
+        if "thanh toán" in name or "sổ giao dịch" in name or "đặt cọc" in name:
+            return True
+    return False
