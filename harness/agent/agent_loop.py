@@ -59,7 +59,49 @@ def run_agent_step(
     # Lần 1 — Planner chính.
     action = _chat()
     if action is not None:
+        return _guard_visual_prereq(action, snapshot)
+
+
+def _guard_visual_prereq(action: dict[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+    """Chặn gọi công cụ thị giác khi kệ chưa hiện ảnh, tránh `VISION_FAILED` oan.
+
+    Model hay gọi `visual_triage_shelf` ngay khi được bật `use_visual_decision`, kể cả lúc chưa
+    bật đèn kệ (0 ảnh) → runtime trả NO_SHELF_IMAGES rồi cả lượt chạy fail. Thay vào đó, nếu kệ
+    chưa có `role="img"`, chuyển thành hành động bật đèn / mở cận cảnh trước.
+    """
+    if str(action.get("type") or "") != "visual_triage_shelf":
         return action
+    shelf_imgs = [r for r in (snapshot.get("refs") or []) if r.get("role") == "img"]
+    if len(shelf_imgs) >= 3:
+        return action
+    lamp = next(
+        (r for r in (snapshot.get("refs") or [])
+         if r.get("role") == "button" and "đèn" in str(r.get("name") or "").casefold()),
+        None,
+    )
+    if lamp is not None:
+        return {
+            "type": "click_ref",
+            "ref": lamp["ref"],
+            "name": lamp["name"],
+            "role": lamp["role"],
+            "region": lamp.get("region", ""),
+            "reason": "kệ chưa có ảnh: bật đèn chiếu sáng giá trưng bày trước khi gọi công cụ thị giác",
+        }
+    close_btn = next(
+        (r for r in (snapshot.get("refs") or []) if str(r.get("name") or "").startswith("Cất lại:")),
+        None,
+    )
+    if close_btn is not None:
+        return {
+            "type": "click_ref",
+            "ref": close_btn["ref"],
+            "name": close_btn["name"],
+            "role": close_btn["role"],
+            "region": close_btn.get("region", ""),
+            "reason": "đóng cận cảnh đang mở để thấy kệ ảnh trước khi gọi công cụ thị giác",
+        }
+    return {"type": "wait", "reason": "chờ kệ ảnh hiển thị (chưa có role=img nào)"}
 
     # [TODO 6.1a] JSON hỏng / thiếu "type" → gọi lại đúng 1 lần với chỉ dẫn sửa cú pháp (vẫn trong trần 3 calls/bước).
     retry_ctx = (

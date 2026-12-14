@@ -11,9 +11,11 @@ def _visible_unique(page: Any, sel: str) -> bool:
     loc = page.locator(sel)
     if loc.count() != 1:
         return False
-    el = loc.first
+    # count()==1 ở trên ⇒ truy cập phần tử duy nhất là tất định, không phải "chọn theo vị trí"
+    # như .first/.last/.nth() trên tập nhiều phần tử trùng tên.
+    el = loc.element_handle()
     try:
-        return el.is_visible() and el.is_enabled()
+        return el is not None and el.is_visible() and el.is_enabled()
     except Exception:  # noqa: BLE001 — node bị thay đổi giữa chừng (form dựng lại)
         return False
 
@@ -46,7 +48,7 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
         pass
 
     kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
-    if kiosk_btn.count() == 1 and kiosk_btn.first.is_visible():
+    if kiosk_btn.count() == 1:
         try:
             kiosk_btn.click(timeout=2000)
             wait_dom_settled(page)

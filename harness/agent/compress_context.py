@@ -72,9 +72,22 @@ def compress_context(
     def _slim_history(match: re.Match[str]) -> str:
         block = match.group(1)
         lines = [ln for ln in block.splitlines() if ln.strip()]
-        if len(lines) > 5:
-            lines = ["(đã lược " + str(len(lines) - 5) + " bước cũ)"] + lines[-5:]
-        return "Lịch sử hành động gần nhất trong phòng:\n" + "\n".join(lines) + "\n"
+        kept = lines[-8:] if len(lines) > 8 else lines
+        # Bảo toàn các bước đã ĐỌC nguồn dữ kiện quan trọng (Khay ví / Hồ sơ / quy chế / Tờ dặn):
+        # nếu cắt mất, mô hình quên rằng đã có thể lấy tài khoản nhận cọc & mức cọc → lặp vô hạn
+        # mở/đóng biểu mẫu. Chỉ thêm 1 dòng gộp, không làm phình prompt.
+        key_marks = ("khay ví", "thẻ ví", "hồ sơ", "quy chế", "tờ dặn", "ngăn thẻ", "bảng sổ", "sổ giao dịch")
+        early_key = [
+            ln for ln in lines[: len(lines) - len(kept)]
+            if any(m in ln.casefold() for m in key_marks) and "cất lại" not in ln.casefold()
+        ]
+        if early_key:
+            kept = ["(đã đọc nguồn dữ kiện: " + " · ".join(
+                ln.split("«")[1].split("»")[0] if "«" in ln else ln[:28] for ln in early_key[:3]
+            ) + ")"] + kept
+        elif len(lines) > len(kept):
+            kept = ["(đã lược " + str(len(lines) - len(kept)) + " bước cũ)"] + kept
+        return "Lịch sử hành động gần nhất trong phòng:\n" + "\n".join(kept) + "\n"
 
     out = re.sub(
         r"Lịch sử hành động gần nhất trong phòng:\n(.*?)(?=\n</room_context>)",

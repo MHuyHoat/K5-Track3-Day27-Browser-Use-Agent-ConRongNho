@@ -82,8 +82,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     model = MODEL_BALANCED
     effort = EFFORT_LOW
     risk = []
-    if room in ("muc_luc", "khi_ap"):
-        model = MODEL_CHEAP        # đọc nhãn / mở đóng đồ vật — bước chữ đơn giản
+    if room == "khi_ap":
+        model = MODEL_CHEAP        # đọc nhãn, mở/đóng đồ vật — bước chữ đơn giản
+    # Phòng Mục Lục là phòng ĐỐ nhiều bước (đọc tờ dặn → ngăn thẻ → bật đèn → kệ 6 ảnh →
+    # mã tem gáy sách → hộp khoá 3 bánh số) nên KHÔNG dùng bậc rẻ nhất; giữ bậc cân bằng.
     if has_alert or failures >= 2:
         model = MODEL_STRONG       # cảnh báo lỗi hoặc thất bại liên tiếp
         effort = "medium"
