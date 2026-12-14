@@ -193,11 +193,33 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     ref = str(action.get("ref") or "").strip()
     item = _find_ref(snapshot, ref) if ref else None
     if item is None:
-        snap_id = snapshot.get("snapshot_id") or "?"
-        return _err(
-            "NOT_FOUND",
-            f"Không tìm thấy ref={ref!r} trong snapshot {snap_id}; cần quan sát lại để lấy ref mới.",
-        )
+        # Mô hình đôi khi chỉ trả `name` (hoặc ref cũ đã chết sau khi form dựng lại). Phân giải lại
+        # theo (role, name, region) TRƯỚC KHI kết luận NOT_FOUND — tránh hỏng cả lượt chạy oan.
+        want_name = _norm_vi_text(action.get("name") or "")
+        want_role = _norm_vi_text(action.get("role") or "")
+        if want_name:
+            cands = [
+                r for r in (snapshot.get("refs") or [])
+                if _norm_vi_text(r.get("name")) == want_name
+                and (not want_role or _norm_vi_text(r.get("role")) == want_role)
+                and _item_opacity(r) >= INVISIBLE_OPACITY
+            ]
+            if len(cands) == 1:
+                item = cands[0]
+                ref = str(item.get("ref") or "").strip()
+            elif len(cands) > 1:
+                want_region = str(action.get("region") or "").strip()
+                matched = _match_by_text(cands, want_region, lambda r: r.get("region") or "") if want_region else []
+                if len(matched) == 1:
+                    item = matched[0]
+                    ref = str(item.get("ref") or "").strip()
+        if item is None:
+            snap_id = snapshot.get("snapshot_id") or "?"
+            return _err(
+                "NOT_FOUND",
+                f"Không tìm thấy ref={ref!r} (name={action.get('name')!r}) trong snapshot {snap_id}; "
+                "cần quan sát lại để lấy ref mới.",
+            )
 
     target_role = _norm_vi_text(item.get("role") or action.get("role") or "")
     target_name = _norm_vi_text(item.get("name") or action.get("name") or "")

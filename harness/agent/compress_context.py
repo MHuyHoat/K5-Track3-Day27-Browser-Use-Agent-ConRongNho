@@ -7,6 +7,32 @@ from typing import Any, Mapping
 from harness.runtime.types import Snapshot, StepContext
 
 
+def _slim_progress_log(prompt: str) -> str:
+    """Giữ 12 mục `tried_actions_log` gần nhất trong khối <progress_log> của prompt.
+
+    `tried_actions_log` do hạ tầng ghi và tăng vô hạn theo số bước; nếu gửi trọn thì prompt phình
+    theo cấp số cộng và chi phí vượt trần. Hành vi cần nhớ (đã mở gì, hỏng ở đâu) nằm trong
+    12 mục gần nhất + khối <room_context>; phần cũ hơn không còn giá trị quyết định.
+    """
+    marker = "<progress_log>"
+    start = prompt.find(marker)
+    if start < 0:
+        return prompt
+    end = prompt.find("</progress_log>", start)
+    if end < 0:
+        return prompt
+    block = prompt[start:end]
+    m = re.search(r'("tried_actions_log"\s*:\s*\[)(.*?)(\]\s*,?\s*"page_events")', block, re.S)
+    if not m:
+        return prompt
+    items = re.findall(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", m.group(2))
+    if len(items) <= 12:
+        return prompt
+    kept = ',\n'.join(items[-12:])
+    new_block = block[:m.start(2)] + "\n" + kept + "\n" + block[m.end(2):]
+    return prompt[:start] + new_block + prompt[end:]
+
+
 def _loop_warning(ctx: Mapping[str, Any]) -> str:
     """Sinh cảnh báo khi phát hiện lặp mở/đóng cùng một đồ vật ≥3 lần.
 
@@ -42,7 +68,10 @@ def _loop_warning(ctx: Mapping[str, Any]) -> str:
     hint = ""
     if missing:
         hint = " Bạn CÒN THIẾU dữ kiện: " + ", ".join(missing) + "."
-    item = stuck[0][0].split(":", 1)[1].strip()
+    try:
+        item = stuck[0][0].split(":", 1)[1].strip() or "đồ vật này"
+    except (IndexError, AttributeError):
+        item = "đồ vật này"
     return (
         f"⚠ CẢNH BÁO VÒNG LẶP: bạn đã mở/đóng «{item}» {stuck[0][1]} lần mà chưa tiến triển.{hint} "
         "ĐỪNG mở lại đồ vật này. Hãy đổi chiến lược: đọc nguồn dữ kiện còn thiếu (ngăn thẻ / tờ dặn / "
@@ -82,8 +111,20 @@ def compress_context(
     if not default_prompt:
         return default_prompt
 
+    try:
+        return _compress_impl(snapshot, route, ctx, default_prompt)
+    except Exception:  # noqa: BLE001 — mọi lỗi nén đều phải rơi về prompt gốc, không được crash
+        return default_prompt
+
+
+def _compress_impl(snapshot: Any, route: Any, ctx: Any, default_prompt: str) -> str:
+    """Phần thân nén (được `compress_context` bọc try/except an toàn)."""
+    # ---- 0) Cắt `tried_actions_log` trong <progress_log>: đây là nguồn phình lớn nhất
+    # (đo thực tế: 348 -> 27.283 ký tự sau 68 bước = 6.820 token, chiếm ~65% prompt).
+    # Chỉ giữ 12 hành động gần nhất + các mốc quan trọng; mô hình không cần lịch sử đầy đủ.
+    out = _slim_progress_log(default_prompt)
+
     # Ảnh chụp màn hình (~15k token/ảnh) do runtime gắn riêng, không nằm trong prompt này.
-    out = default_prompt
 
     # ---- 1) visible_text: bỏ dòng trùng (giữ thứ tự), cắt dòng quá dài, gộp khoảng trắng.
     def _slim_visible(match: re.Match[str]) -> str:

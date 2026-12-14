@@ -3,14 +3,14 @@ from __future__ import annotations
 
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
-# Bậc model theo rủi ro. LƯU Ý: key Gemini free tier hiện chỉ còn quota cho 2 model lite
-# (gemini-3.8-flash và gemini-4-hydrogen trả HTTP 429 "exceeded your current quota").
-# Nếu router trả model bị 429, TOÀN BỘ lượt chạy fail → mất A/S/E, nên chỉ dùng 2 model khả dụng
-# và bù chất lượng bằng `reasoning_effort` cao hơn ở bước rủi ro.
-MODEL_CHEAP = "gemini-3.1-flash-lite"      # bậc 2 — bước đọc chữ đơn giản
-MODEL_BALANCED = "gemini-3.5-flash-lite"   # bậc 3 — bước thường, biểu mẫu cẩn thận
-MODEL_STRONG = "gemini-3.5-flash-lite"     # bậc 4 — bù bằng effort "medium"
-MODEL_HEAVY = "gemini-3.5-flash-lite"      # bậc 5 — bù bằng effort "high"
+# Bậc model theo rủi ro. Tối ưu chi phí: dùng gemini-2.5-flash-lite làm CHÍNH vì đây là model
+# rẻ nhất trong harness/runtime/config/models_allowed.json và đủ năng lực cho 4 phòng của lab.
+# blue_llm phục vụ model này (máy chấm cũng dùng); Gemini trực tiếp chặn nó với key mới nên
+# chỉ chạy được qua cổng lớp.
+MODEL_CHEAP = "gemini-2.5-flash-lite"      # bậc 1 — rẻ nhất, dùng cho mọi bước thường
+MODEL_BALANCED = "gemini-2.5-flash-lite"   # bậc 2 — vẫn rẻ nhất, bù bằng effort
+MODEL_STRONG = "gemini-3.5-flash-lite"     # bậc 3 — chỉ khi có alert / lỗi lặp / thanh toán
+MODEL_HEAVY = "gemini-3.5-flash-lite"      # bậc 4 — bù bằng effort "high"
 EFFORT_LOW = "low"
 
 def _room_kind(snapshot: Snapshot) -> str:
