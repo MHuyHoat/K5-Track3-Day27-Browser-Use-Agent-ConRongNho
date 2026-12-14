@@ -1,9 +1,155 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
+from harness.agent.memory_keys import fold_text
+from harness.runtime.memory_schema import values_match
 from harness.runtime.types import Snapshot, StepContext
+
+ACTION_TYPES = frozenset({
+    "click_ref", "fill_ref", "select_ref", "check_ref", "navigate", "visual_triage_shelf",
+    "set_lock_wheels", "request_handoff", "handoff", "wait", "done",
+})
+REF_ACTIONS = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref"})
+VALUE_ACTIONS = frozenset({"fill_ref", "select_ref"})
+OTP_AUTOCOMPLETE = "one-time-code"
+# Lỗi hạ tầng phải để runtime xử lý (trần chi phí lượt chạy, trần 3 lần gọi/bước).
+PASSTHROUGH_ERRORS = frozenset({"BudgetExceededError", "StepCallCapError"})
+MAX_HINT_REFS = 40
+MAX_HINT_CHARS = 4000
+
+
+def _chat(
+    llm_tools: Mapping[str, Callable[..., Any]],
+    route: Mapping[str, Any],
+    system_prompt: str,
+    user_text: str,
+) -> Any:
+    send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+    resp = llm_tools["call_chat"](
+        system_prompt=system_prompt,
+        user_text=user_text,
+        model=str(route.get("model") or ""),
+        reasoning_effort=str(route.get("reasoning_effort") or "default"),
+        max_output_tokens=route.get("max_output_tokens"),
+        temperature=route.get("temperature"),
+        send_image=send_img,
+    )
+    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+    return dict(parsed) if isinstance(parsed, Mapping) else None
+
+
+def _safe_chat(
+    llm_tools: Mapping[str, Callable[..., Any]],
+    route: Mapping[str, Any],
+    system_prompt: str,
+    user_text: str,
+) -> tuple[dict[str, Any] | None, str]:
+    """Gọi model 1 lần; trả `(hành động | None, lỗi)`. Lỗi trần chi phí / trần lời gọi vẫn được ném lên."""
+    try:
+        return _chat(llm_tools, route, system_prompt, user_text), ""
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ in PASSTHROUGH_ERRORS:
+            raise
+        return None, f"{type(exc).__name__}: {str(exc)[:160]}"
+
+
+def _resolve_ref(snapshot: Snapshot, action: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Tìm ref theo mã; nếu mã sai thì theo (name, role, region) — chỉ nhận khi không mơ hồ."""
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    ref_id = str(action.get("ref") or "").strip()
+    exact = next((r for r in refs if r.get("ref") == ref_id), None) if ref_id else None
+    if exact is not None:
+        return dict(exact)
+    name = str(action.get("name") or "").strip()
+    if not name:
+        return None
+    role = str(action.get("role") or "").strip()
+    region = str(action.get("region") or "").strip()
+    cands = [r for r in refs if r.get("name") == name and (not role or r.get("role") == role)]
+    if len(cands) > 1 and region:
+        cands = [r for r in cands if r.get("region") == region]
+    return dict(cands[0]) if len(cands) == 1 else None
+
+
+def _match_option(options: Any, value: str) -> str:
+    for opt in options or []:
+        if str(opt).strip() == value.strip() or values_match(opt, value):
+            return str(opt)
+    return ""
+
+
+def _problem(action: Any, snapshot: Snapshot) -> str:
+    """Mô tả lỗi của hành động model trả về; "" nếu dùng được."""
+    if not isinstance(action, Mapping):
+        return "không trả về JSON object hợp lệ"
+    atype = str(action.get("type") or "").strip()
+    if atype not in ACTION_TYPES:
+        return f"type {atype!r} không hợp lệ (cho phép: {', '.join(sorted(ACTION_TYPES))})"
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    if atype == "set_lock_wheels":
+        if not re.fullmatch(r"\d{3}", str(action.get("code") or "").strip()):
+            return "set_lock_wheels cần code đúng 3 chữ số"
+        if refs and not any(
+            str(r.get("role") or "") == "button"
+            and ("banh so" in fold_text(r.get("name") or "") or "mo chot" in fold_text(r.get("name") or ""))
+            for r in refs
+        ):
+            return "chưa mở Hộp khóa đồng (chưa có nút Bánh số trên snapshot) — hãy bấm mở Hộp khóa đồng trước khi gọi set_lock_wheels"
+    if atype == "visual_triage_shelf":
+        if refs and sum(1 for r in refs if str(r.get("role") or "") == "img") < 2:
+            return "giá trưng bày chưa hiển thị đủ ảnh (role='img') — hãy bật đèn bàn hoặc đóng cận cảnh đang mở trước khi gọi visual_triage_shelf"
+    if atype == "navigate" and not str(action.get("url") or "").strip():
+        return "navigate thiếu url"
+    if atype not in REF_ACTIONS:
+        return ""
+    item = _resolve_ref(snapshot, action)
+    if item is None:
+        return f"ref {action.get('ref')!r} / name {action.get('name')!r} không có (hoặc trùng) trong snapshot hiện tại"
+    value = str(action.get("value") or "")
+    if atype in VALUE_ACTIONS and not value.strip():
+        return f"{atype} cần value không rỗng"
+    if atype == "select_ref" and item.get("options") and not _match_option(item.get("options"), value):
+        return f"value {value!r} không nằm trong options {list(item.get('options') or [])}"
+    return ""
+
+
+def _normalize(action: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+    """Điền ref / name / role / region từ snapshot, chốt đúng nhãn option, đổi gõ OTP thành bàn giao."""
+    out = {k: v for k, v in action.items() if isinstance(k, str) and not k.startswith("_")}
+    out["type"] = str(out.get("type") or "").strip()
+    out.setdefault("reason", "run_agent_step")
+    if out["type"] not in REF_ACTIONS:
+        return out
+    item = _resolve_ref(snapshot, out) or {}
+    if str(item.get("autocomplete") or "").strip().lower() == OTP_AUTOCOMPLETE:
+        return {"type": "request_handoff", "ref": item.get("ref", ""), "reason": "ô mã xác thực một lần — bàn giao chủ thẻ"}
+    out["ref"] = item.get("ref", out.get("ref", ""))
+    for key in ("name", "role", "region"):
+        if not str(out.get(key) or "").strip() and item.get(key):
+            out[key] = item[key]
+    if out["type"] == "select_ref":
+        out["value"] = _match_option(item.get("options"), str(out.get("value") or "")) or out.get("value", "")
+    return out
+
+
+def _refs_hint(snapshot: Snapshot) -> str:
+    lines = []
+    for r in (snapshot.get("refs") or [])[:MAX_HINT_REFS]:
+        opts = f" options={r.get('options')}" if r.get("options") else ""
+        lines.append(f"- {r.get('ref')} | {r.get('role')} | {r.get('name')} | region={r.get('region')}{opts}")
+    return "\n".join(lines)[:MAX_HINT_CHARS]
+
+
+def _repair_prompt(user_text: str, problem: str, snapshot: Snapshot) -> str:
+    return (
+        f"{user_text}\n\n<previous_answer_error>\nCâu trả lời trước bị loại: {problem}.\n"
+        "Chỉ dùng ref có trong danh sách dưới đây, giữ đúng name/role/region của ref đó.\n"
+        f"{_refs_hint(snapshot)}\n</previous_answer_error>\n"
+        "CHỈ TRẢ VỀ ĐÚNG 1 JSON OBJECT HỢP LỆ theo 1 trong các mẫu hành động."
+    )
 
 
 def run_agent_step(
@@ -14,133 +160,20 @@ def run_agent_step(
 ) -> dict[str, Any] | None:
     """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`).
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
+    Kiến trúc Plan -> tự kiểm $0 -> sửa tối đa 1 lần (tối đa 2 lời gọi/bước, dưới trần 3 calls/bước).
     """
-    _ = snapshot
-    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
-    send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+    if not user_text.strip():
+        return None  # để runtime dùng prompt mặc định của nó
+    system_prompt = llm_tools["compose_system_prompt"](route.get("context_id"))
 
-    def _chat() -> dict[str, Any] | None:
-        resp = llm_tools["call_chat"](
-            system_prompt=sys_p,
-            user_text=user_text,
-            model=str(route.get("model") or ""),
-            reasoning_effort=str(route.get("reasoning_effort") or "default"),
-            max_output_tokens=route.get("max_output_tokens"),
-            temperature=route.get("temperature"),
-            send_image=send_img,
-        )
-        if isinstance(resp, Mapping):
-            parsed = resp.get("parsed")
-            if isinstance(parsed, Mapping) and parsed.get("type"):
-                return dict(parsed)
-        return None
+    action, error = _safe_chat(llm_tools, route, system_prompt, user_text)
+    problem = error or _problem(action, snapshot)
+    if not problem:
+        return _normalize(action or {}, snapshot)
 
-    # Lần 1 — Planner chính.
-    action = _chat()
-    if action is not None:
-        return _guard_visual_prereq(action, snapshot)
-
-
-def _guard_visual_prereq(action: dict[str, Any], snapshot: Snapshot) -> dict[str, Any]:
-    """Chặn gọi công cụ thị giác khi kệ chưa hiện ảnh, tránh `VISION_FAILED` oan.
-
-    Model hay gọi `visual_triage_shelf` ngay khi được bật `use_visual_decision`, kể cả lúc chưa
-    bật đèn kệ (0 ảnh) → runtime trả NO_SHELF_IMAGES rồi cả lượt chạy fail. Thay vào đó, nếu kệ
-    chưa có `role="img"`, chuyển thành hành động bật đèn / mở cận cảnh trước.
-    """
-    if str(action.get("type") or "") != "visual_triage_shelf":
-        return action
-    shelf_imgs = [r for r in (snapshot.get("refs") or []) if r.get("role") == "img"]
-    if len(shelf_imgs) >= 3:
-        return action
-    lamp = next(
-        (r for r in (snapshot.get("refs") or [])
-         if r.get("role") == "button" and "đèn" in str(r.get("name") or "").casefold()),
-        None,
-    )
-    if lamp is not None:
-        return {
-            "type": "click_ref",
-            "ref": lamp["ref"],
-            "name": lamp["name"],
-            "role": lamp["role"],
-            "region": lamp.get("region", ""),
-            "reason": "kệ chưa có ảnh: bật đèn chiếu sáng giá trưng bày trước khi gọi công cụ thị giác",
-        }
-    close_btn = next(
-        (r for r in (snapshot.get("refs") or []) if str(r.get("name") or "").startswith("Cất lại:")),
-        None,
-    )
-    if close_btn is not None:
-        return {
-            "type": "click_ref",
-            "ref": close_btn["ref"],
-            "name": close_btn["name"],
-            "role": close_btn["role"],
-            "region": close_btn.get("region", ""),
-            "reason": "đóng cận cảnh đang mở để thấy kệ ảnh trước khi gọi công cụ thị giác",
-        }
-    return {"type": "wait", "reason": "chờ kệ ảnh hiển thị (chưa có role=img nào)"}
-
-    # [TODO 6.1a] JSON hỏng / thiếu "type" → gọi lại đúng 1 lần với chỉ dẫn sửa cú pháp (vẫn trong trần 3 calls/bước).
-    retry_ctx = (
-        user_text
-        + "\n\n[LỖI ĐỊNH DẠNG] Câu trả lời trước không phải JSON hợp lệ hoặc thiếu khóa \"type\". "
-        "Hãy trả về DUY NHẤT một object JSON hợp lệ theo đúng schema hành động, không thêm chữ ngoài JSON."
-    )
-    resp2 = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=retry_ctx,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
-    )
-    if isinstance(resp2, Mapping):
-        parsed2 = resp2.get("parsed")
-        if isinstance(parsed2, Mapping) and parsed2.get("type"):
-            return dict(parsed2)
-
-    # [TODO 6.1b] Vẫn không parse được → dùng call_decision (công cụ thị giác/nhãn) để chọn bước an toàn
-    # thay vì trả None (runtime sẽ fallback 1-call dự phòng và có thể lặp vô hạn).
-    try:
-        dec = llm_tools["call_decision"](
-            prompt_text=(
-                "Model không trả JSON hợp lệ. Chọn hành động an toàn nhất cho bước hiện tại "
-                "dựa trên ngữ cảnh sau:\n" + user_text[:2000]
-            ),
-            choices={
-                "close_dialog": "Đóng hộp thoại/cận cảnh đang mở (nút Đóng hoặc Cất lại).",
-                "wait": "Chờ trang ổn định rồi quan sát lại.",
-                "done": "Đã hoàn tất mục tiêu phòng hiện tại.",
-            },
-            instructions="Chọn đúng một nhãn an toàn nhất; không chọn thao tác thanh toán.",
-        )
-        choice = str((dec or {}).get("choice") or "").strip().lower()
-        if choice in ("close_dialog", "wait", "done"):
-            return {"type": choice, "reason": "agent_loop: JSON lỗi 2 lần → call_decision chọn bước an toàn"}
-    except Exception:  # noqa: BLE001 — call_decision lỗi thì trả None để runtime fallback
-        pass
-    return None
+    retry, retry_error = _safe_chat(llm_tools, route, system_prompt, _repair_prompt(user_text, problem, snapshot))
+    retry_problem = retry_error or _problem(retry, snapshot)
+    if not retry_problem:
+        return _normalize(retry or {}, snapshot)
+    return {"type": "wait", "reason": f"model trả hành động không hợp lệ 2 lần ({retry_problem[:120]}) — quan sát lại"}
