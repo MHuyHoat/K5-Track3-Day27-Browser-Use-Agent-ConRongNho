@@ -11,11 +11,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k Router   # $0, kiểm định tuyến model & không đếm screen_index
 
-    Bản nền đang chạy (Naive Baseline):
-      Luôn trả về model chat rẻ nhất (`cheapest_chat_model()`) với `reasoning_effort="low"`,
-      `use_visual_decision=False`, `send_image=False`, `context_id=None`. Nhờ vậy bản nền chạy `--live`
-      rất rẻ (theo đơn giá thấp nhất trong `harness/runtime/config/models_allowed.json`) nhưng sẽ bị "mù chữ" ở Phòng Kệ 6 Ảnh (không bật `gemini-decision-1`) và gửi trọn
-      `SKILL.md` ở mọi bước.
+    Cấu hình hiện tại của đội:
+      - Model chính: `gemini-4-hydrogen` (lựa chọn của đội — suy luận mạnh nhất trong danh sách cho
+        các bước thao tác chính; lưu ý đơn giá cao nhất 1,50/7,50 USD per 1M, cần theo dõi `E`).
+      - Bản nền trước đó dùng `cheapest_chat_model()` (rẻ nhất nhưng bị "mù chữ" ở Phòng Kệ 6 Ảnh).
 
     Tiêu chí kiểm chứng (Verification Criteria):
       - Tên `model` PHẢI nằm trong 5 model chat của `harness/runtime/config/models_allowed.json` (tuyệt đối không
@@ -41,7 +40,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     _ = (img_refs, has_alert, has_otp_input, failures, upgrade_requested)
 
     return {
-        "model": cheapest_chat_model(),
+        "model": "gemini-4-hydrogen",
         "reasoning_effort": "low",
         "max_output_tokens": None,
         "temperature": None,
@@ -49,5 +48,5 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         "use_visual_decision": False,
         "context_id": None,
         "subgoal": "",
-        "reason": "naive_baseline: dùng model chat rẻ nhất, chưa bật thị giác kệ ảnh",
+        "reason": "model chính gemini-4-hydrogen theo lựa chọn của đội (suy luận mạnh, chưa bật thị giác kệ ảnh)",
     }
