@@ -3,11 +3,14 @@ from __future__ import annotations
 
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
-# Bậc model theo rủi ro (đơn giá tăng dần; chỉ 4 bậc đầu trong 5 model chat).
+# Bậc model theo rủi ro. LƯU Ý: key Gemini free tier hiện chỉ còn quota cho 2 model lite
+# (gemini-3.8-flash và gemini-4-hydrogen trả HTTP 429 "exceeded your current quota").
+# Nếu router trả model bị 429, TOÀN BỘ lượt chạy fail → mất A/S/E, nên chỉ dùng 2 model khả dụng
+# và bù chất lượng bằng `reasoning_effort` cao hơn ở bước rủi ro.
 MODEL_CHEAP = "gemini-3.1-flash-lite"      # bậc 2 — bước đọc chữ đơn giản
 MODEL_BALANCED = "gemini-3.5-flash-lite"   # bậc 3 — bước thường, biểu mẫu cẩn thận
-MODEL_STRONG = "gemini-3.8-flash"          # bậc 4 — cảnh báo lỗi, thất bại liên tiếp
-MODEL_HEAVY = "gemini-4-hydrogen"          # bậc 5 — chỉ tình huống rất khó
+MODEL_STRONG = "gemini-3.5-flash-lite"     # bậc 4 — bù bằng effort "medium"
+MODEL_HEAVY = "gemini-3.5-flash-lite"      # bậc 5 — bù bằng effort "high"
 EFFORT_LOW = "low"
 
 def _room_kind(snapshot: Snapshot) -> str:
@@ -83,9 +86,11 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         model = MODEL_CHEAP        # đọc nhãn / mở đóng đồ vật — bước chữ đơn giản
     if has_alert or failures >= 2:
         model = MODEL_STRONG       # cảnh báo lỗi hoặc thất bại liên tiếp
+        effort = "medium"
         risk.append("alert" if has_alert else f"failures={failures}")
     if upgrade_requested or failures >= 3:
         model = MODEL_HEAVY        # yêu cầu nâng cấp hoặc kẹt nhiều bước
+        effort = "high"
         risk.append("upgrade_requested" if upgrade_requested else f"failures={failures}")
     if room == "thu_ngan" and (has_otp_input or _has_pay_form(refs)):
         model = MODEL_STRONG       # thu ngân + thanh toán/OTP — rủi ro cao nhất về tiền
@@ -107,7 +112,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     return {
         "model": model,
         "reasoning_effort": effort,
-        "max_output_tokens": None,
+        # Model "thinking" (deepseek/ollama local, Gemini reasoning) tiêu token vào phần suy luận trước khi
+        # sinh content. Trần mặc định 4000 làm cạn ngân sách → content rỗng. Nâng lên 16k (dưới limit 32768);
+        # chi phí vẫn tính theo token THỰC DÙNG nên model dừng sớm không bị đội giá.
+        "max_output_tokens": 16384,
         "temperature": None,
         "send_image": use_visual,
         "use_visual_decision": use_visual,
