@@ -7,6 +7,49 @@ from typing import Any, Mapping
 from harness.runtime.types import Snapshot, StepContext
 
 
+def _loop_warning(ctx: Mapping[str, Any]) -> str:
+    """Sinh cảnh báo khi phát hiện lặp mở/đóng cùng một đồ vật ≥3 lần.
+
+    Đọc `ctx["memory"]["tried_actions_log"]` (do hạ tầng ghi, không thể bịa) và đếm theo
+    `fingerprint` của các hành động ĐÓNG cận cảnh ("Cất lại: X") — dấu hiệu rõ nhất của việc
+    mở rồi đóng lặp lại mà không tiến triển.
+    """
+    memory = ctx.get("memory") if isinstance(ctx, Mapping) else None
+    if not isinstance(memory, Mapping):
+        return ""
+    log = memory.get("tried_actions_log")
+    prog = memory.get("progress_log")
+    if isinstance(prog, Mapping) and prog.get("tried_actions_log"):
+        log = prog.get("tried_actions_log")
+    if not isinstance(log, (list, tuple)) or not log:
+        return ""
+    counts: dict[str, int] = {}
+    for entry in log[-30:]:
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("name") or "")
+        if not name.casefold().startswith("cất lại:"):
+            continue
+        counts[name] = counts.get(name, 0) + 1
+    stuck = [(n, k) for n, k in counts.items() if k >= 3]
+    if not stuck:
+        return ""
+    facts = memory.get("verified_facts")
+    have = set()
+    if isinstance(facts, Mapping):
+        have = {str(k) for k in facts}
+    missing = [x for x in ("drawer_digit", "selected_stamp", "wallet_receiver", "deposit_amount") if x not in have]
+    hint = ""
+    if missing:
+        hint = " Bạn CÒN THIẾU dữ kiện: " + ", ".join(missing) + "."
+    item = stuck[0][0].split(":", 1)[1].strip()
+    return (
+        f"⚠ CẢNH BÁO VÒNG LẶP: bạn đã mở/đóng «{item}» {stuck[0][1]} lần mà chưa tiến triển.{hint} "
+        "ĐỪNG mở lại đồ vật này. Hãy đổi chiến lược: đọc nguồn dữ kiện còn thiếu (ngăn thẻ / tờ dặn / "
+        "kệ ảnh / khay ví), hoặc dùng `set_lock_wheels` với mã 3 số ghép từ chữ số ngăn kệ + 2 số mã tem."
+    )
+
+
 def compress_context(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -35,7 +78,7 @@ def compress_context(
       `room_context` (giữ 5 hành động gần nhất thay vì 12, gộp các cận cảnh trùng). Nhờ vậy giảm
       30–60% token mà không tăng rủi ro bịa `ref` hay mất dữ kiện đã xác thực.
     """
-    del route  # nén thuần trên chuỗi prompt; chỉ dùng snapshot/ctx để quyết định mức nén
+    del route  # chỉ dùng ctx/snapshot để phát hiện lặp; phần nén chạy trên chuỗi prompt
     if not default_prompt:
         return default_prompt
 
@@ -119,6 +162,13 @@ def compress_context(
         count=1,
         flags=re.S,
     )
+
+    # ---- 2b) Chống vòng lặp: nếu cùng một đồ vật được mở/đóng >= 3 lần mà chưa tiến triển,
+    # chèn cảnh báo buộc mô hình đổi chiến lược (đọc nguồn dữ kiện còn thiếu, dùng set_lock_wheels...).
+    loop_note = _loop_warning(ctx)
+    if loop_note:
+        marker = "<room_context>\n"
+        out = out.replace(marker, marker + loop_note + "\n", 1)
 
     # ---- 3) Gộp khoảng trắng thừa giữa các khối (không đụng nội dung khối).
     out = re.sub(r"\n{4,}", "\n\n\n", out)
