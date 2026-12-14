@@ -1,14 +1,157 @@
 """Mô-đun [8] — Thực thi trình duyệt an toàn & đối soát kết cục Sổ giao dịch 5 cột (`harness/agent/browser_tools.py`)."""
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Literal, Mapping, TypeVar
 
 from harness.runtime.agent_dom import ref_handle, ref_state
+from harness.runtime.memory_schema import normalize_dom_text
 from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
+
+ACTION_TIMEOUT_MS = 3000
+SELECT_VALUE_FALLBACK_TIMEOUT_MS = 1500
+NAVIGATE_TIMEOUT_MS = 10_000
+INVISIBLE_OPACITY = 0.05
+MIN_SUBSTRING_MATCH_LEN = 3
+
+_SUPPORTED_REF_ACTIONS = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref"})
+
+_VI_TONE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("oà", "òa"),
+    ("oá", "óa"),
+    ("oả", "ỏa"),
+    ("oã", "õa"),
+    ("oạ", "ọa"),
+    ("oè", "òe"),
+    ("oé", "óe"),
+    ("oẻ", "ỏe"),
+    ("oẽ", "õe"),
+    ("oẹ", "ọe"),
+    ("uỳ", "ùy"),
+    ("uý", "úy"),
+    ("uỷ", "ủy"),
+    ("uỹ", "ũy"),
+    ("uỵ", "ụy"),
+)
+
+_DETACHED_ERROR_MARKERS: tuple[str, ...] = (
+    "not attached to the dom",
+    "execution context was destroyed",
+    "target closed",
+    "target page, context or browser has been closed",
+    "frame was detached",
+    "node is detached",
+    "element is not attached",
+)
+
+_INTERCEPTED_ERROR_MARKERS: tuple[str, ...] = (
+    "intercepts pointer events",
+    "obscured",
+    "another element would receive the click",
+)
+
+_T = TypeVar("_T")
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
     return next((r for r in (snapshot.get("refs") or []) if r.get("ref") == ref), None)
+
+
+def _norm_vi_text(text: Any) -> str:
+    """Chuẩn hóa văn bản (NFC + gộp khoảng trắng + casefold) kèm đồng nhất dấu thanh tiếng Việt cũ/mới."""
+    s = normalize_dom_text(text)
+    for old, new in _VI_TONE_PAIRS:
+        if old in s:
+            s = s.replace(old, new)
+    return s
+
+
+def _match_by_text(
+    candidates: list[_T],
+    query: str,
+    key_fn: Callable[[_T], Any],
+) -> list[_T]:
+    """Khớp văn bản 2 tầng an toàn: ưu tiên khớp chính xác sau chuẩn hóa; 0 khớp mới thử chuỗi con."""
+    q_norm = _norm_vi_text(query)
+    if not q_norm:
+        return []
+    exact = [c for c in candidates if _norm_vi_text(key_fn(c)) == q_norm]
+    if exact:
+        return exact
+    if len(q_norm) < MIN_SUBSTRING_MATCH_LEN:
+        return []
+    return [c for c in candidates if q_norm in _norm_vi_text(key_fn(c))]
+
+
+def _item_opacity(item: RefItem) -> float:
+    raw = item.get("opacity", 1.0)
+    return 1.0 if raw is None else float(raw)
+
+
+def _expected_fingerprint(item: RefItem) -> str:
+    fp = str(item.get("fingerprint") or "").strip()
+    if fp:
+        return fp
+    return f"{item.get('role') or ''}|{item.get('name') or ''}|{item.get('region') or ''}"
+
+
+def _short_err(exc: Exception) -> str:
+    for line in str(exc).splitlines():
+        clean = line.strip()
+        if clean:
+            return clean[:180]
+    return type(exc).__name__
+
+
+def _is_detached_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(marker in low for marker in _DETACHED_ERROR_MARKERS)
+
+
+def _is_intercepted_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(marker in low for marker in _INTERCEPTED_ERROR_MARKERS)
+
+
+def _err(
+    error_code: Literal["STALE_REF", "AMBIGUOUS_TARGET", "NOT_FOUND", "EXEC_ERROR"],
+    detail: str,
+    *,
+    need_reobserve: bool = True,
+) -> ExecuteResult:
+    return {
+        "ok": False,
+        "error_code": error_code,
+        "need_reobserve": need_reobserve,
+        "detail": detail,
+    }
+
+
+def _select_ref_option(el: Any, item: RefItem, raw_val: str) -> ExecuteResult | None:
+    """Chọn option cho `<select>` theo nhãn chuẩn hóa, fallback sang `value=` nếu không khớp nhãn."""
+    options = [str(o) for o in (item.get("options") or []) if str(o).strip()]
+    if options:
+        opt_matched = _match_by_text(options, raw_val, lambda o: o)
+        if len(opt_matched) == 1:
+            el.select_option(label=opt_matched[0], timeout=ACTION_TIMEOUT_MS)
+            return None
+        try:
+            el.select_option(value=raw_val, timeout=SELECT_VALUE_FALLBACK_TIMEOUT_MS)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            if _is_detached_error(exc):
+                raise
+            return _err(
+                "EXEC_ERROR",
+                f"Không khớp lựa chọn {raw_val!r} cho select (options hợp lệ: {options}); {_short_err(exc)}",
+            )
+
+    try:
+        el.select_option(label=raw_val, timeout=ACTION_TIMEOUT_MS)
+    except Exception as exc:  # noqa: BLE001
+        if _is_detached_error(exc):
+            raise
+        el.select_option(value=raw_val, timeout=SELECT_VALUE_FALLBACK_TIMEOUT_MS)
+    return None
 
 
 def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
@@ -17,62 +160,136 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k BrowserTools   # $0, kiểm STALE_REF & AMBIGUOUS_TARGET
 
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thẳng `ref_handle(page, ref)` và `fill`/`select_option`/`check`/`click` mà KHÔNG kiểm tra
-      trùng `(role, name)` theo `<fieldset><legend>` (`AMBIGUOUS_TARGET`) và KHÔNG đối chiếu lại
-      `ref_state(page, ref)` (`STALE_REF`). Chạy được ở nút đơn giản nhưng dễ bấm nhầm nút trùng tên
-      hoặc thao tác trên phần tử đã rời DOM.
-
     Tiêu chí kiểm chứng (Verification Criteria):
       - Nếu `item` không có trong `snapshot["refs"]` -> trả `error_code="NOT_FOUND"`, `need_reobserve=True`.
       - Nếu có >= 2 phần tử cùng `(role, name)` trong `snapshot["refs"]`: bắt buộc lọc theo `action.get("region")`;
         nếu không ra đúng 1 phần tử duy nhất -> trả `error_code="AMBIGUOUS_TARGET"`, `need_reobserve=True`
-        (tuyệt đối không dùng `.first` / `.nth()` chọn bừa).
+        (tuyệt đối không dùng chọn bừa theo thứ tự).
       - Gọi `ref_state(page, ref)`: nếu `not st.get("connected")` hoặc `st.get("fingerprint") != item["fingerprint"]`
         -> trả `error_code="STALE_REF"`, `need_reobserve=True`.
 
     [Lựa chọn kiến trúc · Architecture Choice]:
-      Chiến lược đặt timeout thao tác Playwright và cách báo lỗi `detail` rõ ràng để vòng lặp Agent
-      hiểu ngay cần quan sát lại vùng nào thay vì thử lặp cùng một `ref` đã cũ.
+      So khớp `region` và nhãn `<select>` theo 2 tầng an toàn (khớp chính xác chuẩn hóa + đồng nhất dấu thanh
+      tiếng Việt trước, rồi mới khớp chuỗi con tối thiểu 3 ký tự nếu chỉ có 1 ứng viên), luôn bắt lỗi
+      detach/rerender thành `STALE_REF` và trả `detail` rõ ràng gợi ý hướng phục hồi cho vòng lặp Agent.
     """
-    act_type = action.get("type")
+    act_type = str(action.get("type") or "").strip()
     if act_type == "navigate":
-        page.goto(str(action.get("url", "")), wait_until="load")
+        url = str(action.get("url") or "").strip()
+        if not url:
+            return _err("EXEC_ERROR", "Thiếu url cho thao tác navigate")
+        try:
+            page.goto(url, wait_until="load", timeout=NAVIGATE_TIMEOUT_MS)
+        except Exception as exc:  # noqa: BLE001
+            return _err("EXEC_ERROR", f"Điều hướng thất bại ({_short_err(exc)})")
         return {"ok": True, "error_code": "OK", "need_reobserve": True, "detail": "đã điều hướng"}
 
-    ref = str(action.get("ref") or "")
-    item = _find_ref(snapshot, ref)
+    if act_type not in _SUPPORTED_REF_ACTIONS:
+        return _err("EXEC_ERROR", f"Loại hành động không được hỗ trợ: {act_type!r}")
 
-    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
+    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(role, name)` -> lọc theo `region`
     # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
-    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+    ref = str(action.get("ref") or "").strip()
+    item = _find_ref(snapshot, ref) if ref else None
+    if item is None:
+        snap_id = snapshot.get("snapshot_id") or "?"
+        return _err(
+            "NOT_FOUND",
+            f"Không tìm thấy ref={ref!r} trong snapshot {snap_id}; cần quan sát lại để lấy ref mới.",
+        )
 
-    el = ref_handle(page, ref)
+    target_role = _norm_vi_text(item.get("role") or action.get("role") or "")
+    target_name = _norm_vi_text(item.get("name") or action.get("name") or "")
+    item_visible = _item_opacity(item) >= INVISIBLE_OPACITY
+    same = [
+        r
+        for r in (snapshot.get("refs") or [])
+        if _norm_vi_text(r.get("role")) == target_role
+        and _norm_vi_text(r.get("name")) == target_name
+        and (not item_visible or _item_opacity(r) >= INVISIBLE_OPACITY)
+    ]
+
+    disambiguated = False
+    if len(same) >= 2:
+        avail_regions = [str(r.get("region") or "") for r in same]
+        want_region = str(action.get("region") or "").strip()
+        if not want_region:
+            return _err(
+                "AMBIGUOUS_TARGET",
+                f"Có {len(same)} phần tử trùng ({item.get('role')}, {item.get('name')!r}); "
+                f"thiếu `region` để phân giải (các region hiện có: {avail_regions}).",
+            )
+        matched = _match_by_text(same, want_region, lambda r: r.get("region") or "")
+        if len(matched) != 1:
+            return _err(
+                "AMBIGUOUS_TARGET",
+                f"Không phân giải được duy nhất ({item.get('role')}, {item.get('name')!r}) với region={want_region!r} "
+                f"(khớp {len(matched)}/{len(same)}; các region hiện có: {avail_regions}).",
+            )
+        resolved = matched[0]
+        new_ref = str(resolved.get("ref") or "").strip()
+        if new_ref != ref:
+            disambiguated = True
+        item = resolved
+        ref = new_ref
+
+    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
+    expected_fp = _expected_fingerprint(item)
+    try:
+        st = ref_state(page, ref)
+    except Exception as exc:  # noqa: BLE001
+        return _err(
+            "STALE_REF",
+            f"Không thể kiểm tra ref_state cho ref={ref!r} ({_short_err(exc)}); cần quan sát lại.",
+        )
+
+    connected = bool(st.get("connected")) if isinstance(st, Mapping) else False
+    actual_fp = str(st.get("fingerprint") or "") if isinstance(st, Mapping) else ""
+    if not connected:
+        return _err("STALE_REF", f"Phần tử ref={ref!r} đã rời DOM (disconnected); cần quan sát lại.")
+    if actual_fp != expected_fp:
+        return _err(
+            "STALE_REF",
+            f"Vân tay phần tử ref={ref!r} đã thay đổi (kỳ vọng={expected_fp!r}, thực tế={actual_fp!r}); cần quan sát lại.",
+        )
+
+    try:
+        el = ref_handle(page, ref)
+    except Exception as exc:  # noqa: BLE001
+        return _err(
+            "STALE_REF",
+            f"Không lấy được handle cho ref={ref!r} ({_short_err(exc)}); cần quan sát lại.",
+        )
     if el is None:
-        return {
-            "ok": False,
-            "error_code": "STALE_REF",
-            "need_reobserve": True,
-            "detail": f"ref {ref} không còn trên trang",
-        }
+        return _err("STALE_REF", f"ref={ref!r} không còn handle trên trang; cần quan sát lại.")
+
     try:
         if act_type == "fill_ref":
-            el.fill(str(action.get("value", "")), timeout=3000)
+            el.fill(str(action.get("value", "")), timeout=ACTION_TIMEOUT_MS)
         elif act_type == "select_ref":
-            el.select_option(label=str(action.get("value", "")), timeout=3000)
+            sel_err = _select_ref_option(el, item, str(action.get("value", "")))
+            if sel_err is not None:
+                return sel_err
         elif act_type == "check_ref":
-            el.check(timeout=3000)
+            el.check(timeout=ACTION_TIMEOUT_MS)
         else:
-            el.click(timeout=3000)
-    except Exception as e:  # noqa: BLE001
-        return {
-            "ok": False,
-            "error_code": "EXEC_ERROR",
-            "need_reobserve": True,
-            "detail": str(e).splitlines()[0][:160],
-        }
-    return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": "đã thực thi"}
+            el.click(timeout=ACTION_TIMEOUT_MS)
+    except Exception as exc:  # noqa: BLE001
+        if _is_detached_error(exc):
+            return _err(
+                "STALE_REF",
+                f"Phần tử ref={ref!r} đã tách khỏi DOM khi thực thi ({_short_err(exc)}); cần quan sát lại.",
+            )
+        if _is_intercepted_error(exc):
+            return _err(
+                "EXEC_ERROR",
+                f"Phần tử ref={ref!r} bị lớp phủ che khuất ({_short_err(exc)}); "
+                'hãy đóng hộp thoại hoặc bấm "Cất lại: ..." trước khi thao tác.',
+            )
+        return _err("EXEC_ERROR", _short_err(exc))
+
+    detail = f"đã thực thi (phân giải theo region: {item.get('region')})" if disambiguated else "đã thực thi"
+    return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": detail}
 
 
 def verify_outcome(
