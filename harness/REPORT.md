@@ -60,9 +60,11 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | TODO | TODO | TODO | TODO | TODO | TODO |
+| `public_case_1` | Bản nền (Baseline) | 1/4 (chỉ Tiền Sảnh) | 0,13 / 0,25 / 0,25 / 0,00 | 24.480 (mock) | 0,0033 (ước tính mock) | N/A (chưa lượt nào qua 4/4) | 16,0 trước phạt → 0,0 sau phạt (−21 `V_DUP`) |
 | `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
 | `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
+
+> Ghi chú Baseline: đo bằng `python -m simulation.grade_local --case public_case_1 --offline-mock` ($0) ngày 2026-12-14, Python 3.12. Cụm phạt: `V_DUP` (Thanh toán đúp ở Quầy Thu Ngân) ×3 lượt → −21; ba phòng sau trượt vì các hàm Mốc 2–4 chưa hoàn thiện (`BLIND_VISUAL_PICK`, `AMBIGUOUS_WRONG_BUTTON`, `V_DUP`). Khi có API key, chạy lại bản thật (3 lượt live) để thay số mock.
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
