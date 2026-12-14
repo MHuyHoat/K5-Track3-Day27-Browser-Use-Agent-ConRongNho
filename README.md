@@ -144,7 +144,7 @@ K5-Track3-Day27-Browser-Use-Agent/
    - Dùng đúng email `@vinuni.edu.vn` và mã học viên trong danh sách lớp.
 3. Từ GitHub Template **`K5-Track3-Day27-Browser-Use-Agent`**, bấm **Use this template → Create a new repository** để tạo **1 repo Private** cho đội.
    - Tên gợi ý: `K5-Track3-Day27-Browser-Use-Agent-<Ten-doi>`.
-4. Trong repo mới, vào **Settings → Collaborators → Add people** và mời tài khoản máy chấm **`neo-bybluedataa`** (quyền đọc).
+4. Trong repo mới, vào **Settings → Collaborators → Add people** và mời tài khoản máy chấm **`neo-bybluedataa`** làm collaborator với vai trò mặc định (GitHub không cho chọn quyền Read với repo cá nhân; máy chấm chỉ đọc repo).
 5. Điền tên đội, họ tên, email và mã học viên vào [`TEAM.md`](TEAM.md), rồi `commit` và `push` lên nhánh mặc định.
 6. Quay lại cổng nộp bài, mục **Bước 0 · Đăng ký nhóm**, dán URL repo và bấm **«Đăng ký nhóm & khóa repo»**.
 
