@@ -109,6 +109,14 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     # Bật Multimodal Decision khi kênh chữ mù ở kệ ảnh (TODO 4.1).
     use_visual = shelf or room == "muc_luc_shelf"
 
+    # Chỉ gửi ảnh chụp màn hình ở bước có giá trị thị giác cao (mỗi ảnh ~15k token = 3-5x phần chữ):
+    #  - trang có ảnh/mâm ảnh hoặc kệ ảnh (đọc chi tiết hình)
+    #  - biểu mẫu thanh toán ở quầy thu ngân (đối chiếu bố cục)
+    #  - có cảnh báo lỗi (cần đọc kỹ vùng lỗi)
+    # Không gửi ở bước điều hướng/đọc chữ thường để giữ chi phí dưới trần 0,35 USD/lượt.
+    has_img_refs = bool([r for r in refs if r.get("role") == "img"])
+    send_screenshot = (has_img_refs and not use_visual) or (room == "thu_ngan" and has_alert)
+
     return {
         "model": model,
         "reasoning_effort": effort,
@@ -117,7 +125,9 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         # chi phí vẫn tính theo token THỰC DÙNG nên model dừng sớm không bị đội giá.
         "max_output_tokens": 16384,
         "temperature": None,
-        "send_image": use_visual,
+        # Kệ ảnh: dùng công cụ thị giác chuyên dụng (use_visual_decision) — runtime tự đẩy 6 ảnh vào đó.
+        # Bước khác: chỉ gửi ảnh chụp màn hình khi thật cần (send_screenshot) — tránh đội chi phí.
+        "send_image": send_screenshot,
         "use_visual_decision": use_visual,
         "context_id": context_id,
         "subgoal": room,
