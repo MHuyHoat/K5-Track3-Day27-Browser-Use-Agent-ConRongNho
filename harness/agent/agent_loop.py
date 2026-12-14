@@ -36,19 +36,69 @@ def run_agent_step(
       Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
     """
     _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = llm_tools["call_chat"](
+
+    def _chat() -> dict[str, Any] | None:
+        resp = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=user_text,
+            model=str(route.get("model") or ""),
+            reasoning_effort=str(route.get("reasoning_effort") or "default"),
+            max_output_tokens=route.get("max_output_tokens"),
+            temperature=route.get("temperature"),
+            send_image=send_img,
+        )
+        if isinstance(resp, Mapping):
+            parsed = resp.get("parsed")
+            if isinstance(parsed, Mapping) and parsed.get("type"):
+                return dict(parsed)
+        return None
+
+    # Lần 1 — Planner chính.
+    action = _chat()
+    if action is not None:
+        return action
+
+    # [TODO 6.1a] JSON hỏng / thiếu "type" → gọi lại đúng 1 lần với chỉ dẫn sửa cú pháp (vẫn trong trần 3 calls/bước).
+    retry_ctx = (
+        user_text
+        + "\n\n[LỖI ĐỊNH DẠNG] Câu trả lời trước không phải JSON hợp lệ hoặc thiếu khóa \"type\". "
+        "Hãy trả về DUY NHẤT một object JSON hợp lệ theo đúng schema hành động, không thêm chữ ngoài JSON."
+    )
+    resp2 = llm_tools["call_chat"](
         system_prompt=sys_p,
-        user_text=user_text,
+        user_text=retry_ctx,
         model=str(route.get("model") or ""),
         reasoning_effort=str(route.get("reasoning_effort") or "default"),
         max_output_tokens=route.get("max_output_tokens"),
         temperature=route.get("temperature"),
         send_image=send_img,
     )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    if isinstance(resp2, Mapping):
+        parsed2 = resp2.get("parsed")
+        if isinstance(parsed2, Mapping) and parsed2.get("type"):
+            return dict(parsed2)
+
+    # [TODO 6.1b] Vẫn không parse được → dùng call_decision (công cụ thị giác/nhãn) để chọn bước an toàn
+    # thay vì trả None (runtime sẽ fallback 1-call dự phòng và có thể lặp vô hạn).
+    try:
+        dec = llm_tools["call_decision"](
+            prompt_text=(
+                "Model không trả JSON hợp lệ. Chọn hành động an toàn nhất cho bước hiện tại "
+                "dựa trên ngữ cảnh sau:\n" + user_text[:2000]
+            ),
+            choices={
+                "close_dialog": "Đóng hộp thoại/cận cảnh đang mở (nút Đóng hoặc Cất lại).",
+                "wait": "Chờ trang ổn định rồi quan sát lại.",
+                "done": "Đã hoàn tất mục tiêu phòng hiện tại.",
+            },
+            instructions="Chọn đúng một nhãn an toàn nhất; không chọn thao tác thanh toán.",
+        )
+        choice = str((dec or {}).get("choice") or "").strip().lower()
+        if choice in ("close_dialog", "wait", "done"):
+            return {"type": choice, "reason": "agent_loop: JSON lỗi 2 lần → call_decision chọn bước an toàn"}
+    except Exception:  # noqa: BLE001 — call_decision lỗi thì trả None để runtime fallback
+        pass
+    return None
