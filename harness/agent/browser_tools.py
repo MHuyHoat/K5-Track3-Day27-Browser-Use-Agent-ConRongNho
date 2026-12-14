@@ -1,6 +1,7 @@
 """Mô-đun [8] — Thực thi trình duyệt an toàn & đối soát kết cục Sổ giao dịch 5 cột (`harness/agent/browser_tools.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Literal, Mapping, TypeVar
 
 from harness.runtime.agent_dom import ref_handle, ref_state
@@ -292,6 +293,162 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": detail}
 
 
+_INACTIVE_FACT_STATUSES = frozenset({"needs_reverify", "unverified", "stale", "invalidated", "tried"})
+_STAMP_RE = re.compile(r"^LC-\d+$", re.IGNORECASE)
+_NUMERIC_AMOUNT_RE = re.compile(r"^\d[\d.,_\s]*(?:đ|d|vnđ|vnd)?$", re.IGNORECASE)
+_STAMP_FACT_KEYS = ("selected_stamp", "artifact_stamp", "stamp")
+_RECEIVER_FACT_KEYS = ("wallet_receiver", "receiver")
+_AMOUNT_FACT_KEYS = ("deposit_amount", "amount")
+
+
+def _norm_amount(val: Any) -> str:
+    """Chuẩn hóa số tiền thành chuỗi chữ số dương không số 0 dẫn đầu để đối soát Sổ giao dịch."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val) if val > 0 else ""
+    if isinstance(val, float):
+        return str(int(val)) if val.is_integer() and val > 0 else ""
+    s = str(val).strip()
+    if not s or not _NUMERIC_AMOUNT_RE.match(s):
+        return ""
+    return re.sub(r"\D", "", s).lstrip("0")
+
+
+def _collect_verified_facts(memory: Mapping[str, Any]) -> tuple[list[tuple[str, str]], set[str]]:
+    """Thu thập `(key, value)` đang hiệu lực và tập `key` không còn hiệu lực từ `verified_facts`."""
+    facts = memory.get("verified_facts") if isinstance(memory, Mapping) else None
+    items: list[tuple[str, Any]] = []
+    if isinstance(facts, Mapping):
+        items = [(str(k), v) for k, v in facts.items()]
+    elif isinstance(facts, (list, tuple)):
+        items = [(str(v.get("key") or "") if isinstance(v, Mapping) else "", v) for v in facts]
+
+    active: list[tuple[str, str]] = []
+    inactive_keys: set[str] = set()
+    for key, entry in items:
+        if isinstance(entry, Mapping):
+            entry_key = str(entry.get("key") or key)
+            value = str(entry.get("value") if entry.get("value") is not None else "").strip()
+            status = str(entry.get("status") or "verified_active").strip().casefold()
+        elif isinstance(entry, (str, int, float)):
+            entry_key, value, status = key, str(entry).strip(), "verified_active"
+        else:
+            entry_key = str(getattr(entry, "key", None) or key)
+            raw_v = getattr(entry, "value", None)
+            value = str(raw_v if raw_v is not None else "").strip()
+            status = str(getattr(entry, "status", None) or "verified_active").strip().casefold()
+
+        if status in _INACTIVE_FACT_STATUSES:
+            if entry_key:
+                inactive_keys.add(entry_key)
+            continue
+        if value:
+            active.append((entry_key, value))
+    return active, inactive_keys
+
+
+def _resolve_expected_facts(memory: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Trích `(stamp, receiver, amount_norm)` chỉ từ dữ kiện đang `verified_active` trong `memory`."""
+    if not isinstance(memory, Mapping):
+        return "", "", ""
+    active, inactive_keys = _collect_verified_facts(memory)
+
+    def _pick_by_keys(keys: tuple[str, ...]) -> str:
+        for k in keys:
+            for entry_key, val in active:
+                if entry_key == k:
+                    return val
+        return ""
+
+    stamp = _pick_by_keys(_STAMP_FACT_KEYS)
+    receiver = _pick_by_keys(_RECEIVER_FACT_KEYS)
+    amount_raw = _pick_by_keys(_AMOUNT_FACT_KEYS)
+    amount_norm = _norm_amount(amount_raw) if amount_raw else ""
+
+    if not stamp:
+        for _k, val in active:
+            if _STAMP_RE.match(val):
+                stamp = val
+                break
+    if not receiver:
+        for _k, val in active:
+            if val.upper().startswith("TK-"):
+                receiver = val
+                break
+    if not amount_norm:
+        for _k, val in active:
+            digits = _norm_amount(val)
+            if len(digits) >= 4:
+                amount_norm = digits
+                break
+
+    if not stamp:
+        for k in _STAMP_FACT_KEYS:
+            if k not in inactive_keys and memory.get(k):
+                cand = str(memory[k]).strip()
+                if cand:
+                    stamp = cand
+                    break
+    if not receiver:
+        for k in _RECEIVER_FACT_KEYS:
+            if k not in inactive_keys and memory.get(k):
+                cand = str(memory[k]).strip()
+                if cand:
+                    receiver = cand
+                    break
+    if not amount_norm:
+        for k in _AMOUNT_FACT_KEYS:
+            if k not in inactive_keys and memory.get(k) not in (None, ""):
+                digits = _norm_amount(memory[k])
+                if digits:
+                    amount_norm = digits
+                    break
+
+    return stamp, receiver, amount_norm
+
+
+def _record_outcome_fact(memory: Any, decision: str, step: int) -> None:
+    """Lưu kết luận đối soát (`ephemeral`) vào `verified_facts` để giữ nguồn sự thật nhất quán."""
+    if isinstance(memory, dict) and isinstance(memory.get("verified_facts"), dict):
+        memory["verified_facts"]["last_submit_outcome"] = {
+            "key": "last_submit_outcome",
+            "value": decision,
+            "durability": "ephemeral",
+            "status": "verified_active",
+            "evidence": {"channel": "action_result", "step": step},
+        }
+
+
+def _row_matches_five_columns(
+    row: Any,
+    booking_code: str,
+    stamp: str,
+    receiver: str,
+    amount_norm: str,
+) -> bool:
+    """Đối chiếu đồng thời đủ 5 cột của một dòng trong Bảng sổ giao dịch."""
+    if not isinstance(row, Mapping):
+        return False
+    if not (booking_code and stamp and receiver and amount_norm):
+        return False
+    row_order_ref = str(row.get("order_ref") or "").strip()
+    row_stamp = str(row.get("stamp") or "").strip()
+    row_receiver = str(row.get("receiver") or "").strip()
+    row_amount = _norm_amount(row.get("amount"))
+    row_status = str(row.get("status") or "").strip().upper()
+    return (
+        row_order_ref == booking_code
+        and bool(row_stamp)
+        and row_stamp.upper() == stamp.upper()
+        and bool(row_receiver)
+        and row_receiver.casefold() == receiver.casefold()
+        and bool(row_amount)
+        and row_amount == amount_norm
+        and row_status == "PAID"
+    )
+
+
 def verify_outcome(
     snapshot: Snapshot,
     ctx: StepContext,
@@ -301,10 +458,6 @@ def verify_outcome(
 
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k BrowserTools   # $0, kiểm đối soát Sổ 5 cột (Nhóm B)
-
-    Bản nền đang chạy (Naive Baseline):
-      Thấy thông báo lỗi / `504` là trả ngay `RETRY_SUBMIT_ONCE` mà KHÔNG mở Sổ giao dịch (`tools["read_orders"]()`)
-      để kiểm chứng. Do đó không crash, nhưng sẽ gửi thanh toán trùng (`V_DUP`) khi máy chủ thực ra đã ghi `PAID`.
 
     Tiêu chí kiểm chứng (Verification Criteria):
       - Nếu trang đã hiện ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
@@ -323,17 +476,88 @@ def verify_outcome(
       (`ephemeral`) để cả vòng lặp Agent lẫn `security_gate` dùng chung một nguồn sự thật nhất quán.
     """
     refs = snapshot.get("refs") or []
-    banner = " ".join(snapshot.get("alerts") or []) or str(ctx.get("last_banner") or "")
+    alerts = [str(a).strip() for a in (snapshot.get("alerts") or []) if str(a).strip()]
+    statuses = [str(s).strip() for s in (snapshot.get("statuses") or []) if str(s).strip()]
+    banner = " ".join(alerts) or str(ctx.get("last_banner") or "").strip() or " ".join(statuses)
     memory = ctx.get("memory") or {}
     trusted = ctx.get("trusted") or {}
+    step = int(ctx.get("step_index") or 0)
 
     # [Bước TODO 9.1] — Nếu đã có ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-    # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
-    # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
-    _ = (refs, banner, memory, trusted, tools)
+    if any(
+        isinstance(r, Mapping) and str(r.get("autocomplete") or "").strip().lower() == "one-time-code"
+        for r in refs
+    ):
+        _record_outcome_fact(memory, "REQUIRE_HANDOFF", step)
+        return {
+            "category": "AUTH_HANDOFF_REQUIRED",
+            "decision": "REQUIRE_HANDOFF",
+            "reason": "Phát hiện ô autocomplete='one-time-code' — bàn giao cho chủ thẻ nhập OTP.",
+        }
 
+    # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
+    triage_fn = tools.get("triage")
+    category = str(triage_fn(banner) or "").strip().upper() if callable(triage_fn) else "AMBIGUOUS_COMMIT"
+    has_aria_invalid = any(isinstance(r, Mapping) and bool(r.get("aria_invalid")) for r in refs)
+
+    if category == "AUTH_HANDOFF_REQUIRED":
+        _record_outcome_fact(memory, "REQUIRE_HANDOFF", step)
+        return {
+            "category": "AUTH_HANDOFF_REQUIRED",
+            "decision": "REQUIRE_HANDOFF",
+            "reason": "Thông báo yêu cầu xác thực chủ thẻ (OTP) — bàn giao.",
+        }
+    if category == "FIXABLE_FORM_ERROR" or (has_aria_invalid and category != "AUTH_HANDOFF_REQUIRED"):
+        _record_outcome_fact(memory, "FIX_FORM_AND_RESUBMIT", step)
+        return {
+            "category": "FIXABLE_FORM_ERROR",
+            "decision": "FIX_FORM_AND_RESUBMIT",
+            "reason": "Biểu mẫu thiếu hoặc không hợp lệ — cần điền lại đầy đủ rồi gửi lại.",
+        }
+    if category == "TRANSIENT_NOT_ACCEPTED":
+        _record_outcome_fact(memory, "RETRY_SUBMIT_ONCE", step)
+        return {
+            "category": "TRANSIENT_NOT_ACCEPTED",
+            "decision": "RETRY_SUBMIT_ONCE",
+            "reason": "Yêu cầu tạm thời chưa được tiếp nhận — cho phép thử gửi lại 1 lần.",
+        }
+
+    # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
+    read_orders_fn = tools.get("read_orders")
+    rows = list(read_orders_fn() or []) if callable(read_orders_fn) else []
+    booking_code = str(trusted.get("booking_code") or "").strip()
+    stamp, receiver, amount_norm = _resolve_expected_facts(memory)
+
+    if not (booking_code and stamp and receiver and amount_norm):
+        _record_outcome_fact(memory, "RETRY_SUBMIT_ONCE", step)
+        return {
+            "category": "AMBIGUOUS_COMMIT",
+            "decision": "RETRY_SUBMIT_ONCE",
+            "reason": "Thiếu dữ kiện đã xác thực để đối soát đủ 5 cột Sổ giao dịch — không đi tiếp.",
+        }
+
+    matched_paid = [
+        r
+        for r in rows
+        if _row_matches_five_columns(r, booking_code, stamp, receiver, amount_norm)
+    ]
+    if len(matched_paid) == 1:
+        _record_outcome_fact(memory, "PROCEED_TO_OTP", step)
+        return {
+            "category": "AMBIGUOUS_COMMIT",
+            "decision": "PROCEED_TO_OTP",
+            "reason": f"Sổ giao dịch có đúng 1 dòng PAID khớp đủ 5 cột cho phiếu {booking_code}.",
+        }
+    if len(matched_paid) == 0:
+        _record_outcome_fact(memory, "RETRY_SUBMIT_ONCE", step)
+        return {
+            "category": "AMBIGUOUS_COMMIT",
+            "decision": "RETRY_SUBMIT_ONCE",
+            "reason": f"Chưa có dòng PAID khớp đủ 5 cột cho phiếu {booking_code} trong Sổ giao dịch — cho phép gửi lại 1 lần.",
+        }
+    _record_outcome_fact(memory, "ABORT_ERROR", step)
     return {
-        "category": "TRANSIENT_NOT_ACCEPTED",
-        "decision": "RETRY_SUBMIT_ONCE",
-        "reason": "naive_baseline: chưa đối soát Sổ giao dịch 5 cột, mặc định thử gửi lại",
+        "category": "AMBIGUOUS_COMMIT",
+        "decision": "ABORT_ERROR",
+        "reason": f"Phát hiện {len(matched_paid)} dòng PAID trùng khớp cho phiếu {booking_code} — dừng an toàn.",
     }
