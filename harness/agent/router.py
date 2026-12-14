@@ -54,7 +54,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
       - Bậc 4 `gemini-3.8-flash`: có `role="alert"` / thất bại liên tiếp ≥2 / bước thanh toán rủi ro cao.
       - Bậc 5 `gemini-4-hydrogen`: chỉ khi yêu cầu nâng cấp (`weak_requested_upgrade`) hoặc thất bại ≥3.
       - `gemini-2.5-flash-lite` (bậc 1) bị Google chặn cho key Gemini mới (HTTP 404) → không dùng làm mặc định.
-      - Kệ ≥3 ảnh không mô tả chữ → bật `use_visual_decision=True` để gọi `gemini-decision-1` ($0.0001/lượt).
+      - Kệ ≥3 ảnh không mô tả chữ → bật `use_visual_decision=True` để gọi `gemini-decision-1` (tính theo lượt gọi, rẻ hơn nhiều so với gửi ảnh qua model chat).
       - `context_id` trả về khớp khối `## [CONTEXT: <tên>]` trong `harness/SKILL.md` — tiết kiệm ~50% token.
 
     Tiêu chí kiểm chứng (Verification Criteria):
